@@ -1,89 +1,144 @@
 from fastapi import FastAPI, Depends
-from models import Product
-from database import session , base , engine
-import database_models
 from sqlalchemy.orm import Session
+import requests
+
+from models import Product
+from database import session, engine
+import database_models
+from dotenv import load_dotenv
+import os
+
+load_dotenv()
 
 app = FastAPI()
 
-database_models.Base.metadata.create_all(bind = engine)         #this will create tables in the db for us
+database_models.Base.metadata.create_all(bind=engine)
 
-@app.get("/")
-def health():
-    return {"Message": "All is good!!"}
+MEASUREMENT_ID = os.getenv("MEASUREMENT_ID")                # Measurement ID is for identifying the property (GA4 property)
+API_SECRET = os.getenv("API_SECRET")                        # API_SECRET is for allowing our backend to send data to GA4 (authenic user)
 
-# Ese likhenge to db ki table me entry nhi hogi
-my_products = [         
-    Product(id=1,name="Brush",desc="A very good brush",price=99,quantity=10),
-    Product(id=2,name="Bat",desc="Mongoose Bat",price=995,quantity=4),
-    Product(id=3,name="Car",desc="Range Rover",price=120000,quantity=3),
-    Product(id=4,name="Bottle",desc="Gammaedge Bottle",price=49,quantity=1)
-]
 
-# Ese likhenge to db ki table me entry hogi
-def init_db():
-    db = session()
+def send_event(event_name, params):
+    url = f"https://www.google-analytics.com/mp/collect?measurement_id={MEASUREMENT_ID}&api_secret={API_SECRET}"
 
-    count = db.query(database_models.Product).count()
+    payload = {
+        "client_id": "123456.789012",
+        "events": [
+            {
+                "name": event_name,
+                "params": {
+                    **params,
+                    "engagement_time_msec": 100,
+                    "session_id": 1,
+                    "debug_mode": 1
+                }
+            }
+        ]
+    }
 
-    if count == 0:
-        for product in my_products:
-            db.add(database_models.Product(**product.model_dump()))
+    try:
+        print("Sending event: ", payload)
+        response = requests.post(url, json=payload)
+        print("Status: ", response.status_code)
+        print("Response: ", response.text)
 
-        db.commit()                 # commit se hi changes table me insert honge, otherwise nhi honge
+    except Exception as e:
+        print("GA4 Error:", e)
 
-init_db()
-
-# model_dump() is an pydantic function, which is converting product object into dictionary format. 
-# ** - Unpacking operator which passess the key and value forward
-# Problem ye h ki, jab jab reload hoga tb tb db ki table me insert krna chahega,and will raise error bcz PK me already exists h wo chiz, dubara kyo krni h
-
-'''
-@app.get("/products")
-def get_products():
-    return my_products
-'''
-def get_db():
+def get_db():                       # DB dependency
     db = session()
     try:
         yield db
     finally:
         db.close()
 
-@app.get("/products")
+def init_db():
+    db = session()
+
+    if db.query(database_models.Product).first() is None:
+        initial_products = [
+            {"id": 1, "name": "Brush", "desc": "A very good brush", "price": 99, "quantity": 10},
+            {"id": 2, "name": "Bat", "desc": "Mongoose Bat", "price": 995, "quantity": 4},
+            {"id": 3, "name": "Car", "desc": "Range Rover", "price": 120000, "quantity": 3},
+            {"id": 4, "name": "Bottle", "desc": "Gammaedge Bottle", "price": 49, "quantity": 1}
+        ]
+
+        for product in initial_products:
+            db.add(database_models.Product(**product))
+        db.commit()
+
+    db.close()
+
+init_db()
+
+@app.get("/")
+def health():
+    return {"message": "All is good!!"}
+
+
+@app.get("/products")                                       # To get all the productss
 def get_products(db: Session = Depends(get_db)):
+    products = db.query(database_models.Product).all()
 
-    
-    return my_products
+    send_event("view_products", {"count": len(products)})
+
+    return products
 
 
-@app.get("/products/{id}")          # Jab Jab route parameters lenge
-def get_productsById(id:int):       # yha pe data type define krna pdega
-    
-    for product in my_products:
-        if (product.id == id):
-            return product
-    return "Product not found"
+@app.get("/products/{id}")
+def get_product_by_id(id: int, db: Session = Depends(get_db)):
+    product = db.query(database_models.Product).filter(database_models.Product.id == id).first()
 
-@app.post("/products")                  # Ye krne ke liye form chahiye, swagger will provide us that functionality
-def add_product(product: Product):      # Taking the 'product' and its type is Product(class) 
-    my_products.append(product)         #my_products list me ek 'product' add krna h
-    return my_products
+    if product:
+        send_event("view_product", {"product_id": id})
+        return product
 
-@app.put("/products")
-def update_product(id: int, product: Product):
-    for i in range(len(my_products)):
-        if (my_products[i].id == id):           # jo id input me di jayegi wahi wali entry update hogi
-            my_products[i] = product
-            return "Product Updated"
-    return "Product Not Found"
+    return {"message": "Product not found"}
 
-@app.delete("/products")
-def delete_product(id: int):
-    for i in range(len(my_products)):
-        if (my_products[i].id == id):
-            my_products.pop(i)
-            return "Deleted Successfully"
-    return "Product not Found"
 
-# psycopg2 is a PostgreSQL database adapter for python
+@app.post("/products")
+def add_product(product: Product, db: Session = Depends(get_db)):
+    new_product = database_models.Product(**product.model_dump())
+
+    db.add(new_product)
+    db.commit()
+    db.refresh(new_product)
+
+    send_event("create_product", {
+        "product_name": product.name,
+        "price": product.price
+    })
+
+    return new_product
+
+
+@app.put("/products/{id}")
+def update_product(id: int, product: Product, db: Session = Depends(get_db)):
+    existing = db.query(database_models.Product).filter(database_models.Product.id == id).first()
+
+    if not existing:
+        return {"message": "Product not found"}
+
+    for key, value in product.model_dump().items():
+        setattr(existing, key, value)
+
+    db.commit()
+
+    send_event("update_product", {"product_id": id})
+
+    return {"message": "Product updated successfully"}
+
+
+@app.delete("/products/{id}")
+def delete_product(id: int, db: Session = Depends(get_db)):
+    product = db.query(database_models.Product).filter(database_models.Product.id == id).first()
+
+    if not product:
+        return {"message": "Product not found"}
+
+    db.delete(product)
+    db.commit()
+
+    send_event("delete_product", {"product_id": id})
+
+    return {"message": "Deleted successfully"}
