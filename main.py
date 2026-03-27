@@ -1,12 +1,12 @@
+import requests
+import uuid
+import os
 from fastapi import FastAPI, Depends
 from sqlalchemy.orm import Session
-import requests
-
 from models import Product
 from database import session, engine
 import database_models
 from dotenv import load_dotenv
-import os
 
 load_dotenv()
 
@@ -22,7 +22,7 @@ def send_event(event_name, params):
     url = f"https://www.google-analytics.com/mp/collect?measurement_id={MEASUREMENT_ID}&api_secret={API_SECRET}"
 
     payload = {
-        "client_id": "123456.789012",
+        "client_id": str(uuid.uuid4()),
         "events": [
             {
                 "name": event_name,
@@ -30,7 +30,6 @@ def send_event(event_name, params):
                     **params,
                     "engagement_time_msec": 100,
                     "session_id": 1,
-                    "debug_mode": 1
                 }
             }
         ]
